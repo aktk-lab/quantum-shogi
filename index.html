@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>量子将棋（PWA・単一HTML版）</title>
+<title>量子将棋 v2（AI対応・PWA・単一HTML）</title>
 
 <!-- 筆文字風フォント -->
 <link href="https://fonts.googleapis.com/css2?family=Yuji+Syuku&display=swap" rel="stylesheet">
@@ -18,6 +18,7 @@
 <style>
   html, body, #root { height: 100%; }
   body { background: #0b1020; }
+
   /* 五角形の将棋駒（木目風） */
   .piece {
     width: 2.45rem; height: 2.7rem;
@@ -38,21 +39,27 @@
     background: #111827; color: #fff; padding: 0 4px; border-radius: 8px; opacity: .85;
   }
   .piece-rot .badge { transform: rotate(180deg); } /* 駒回転時もバッジ正立 */
+
+  /* トグルの小さめスイッチ風 */
+  .toggle { appearance:none; width:40px; height:22px; background:#ddd; border-radius:999px; position:relative; outline:none; cursor:pointer; }
+  .toggle:checked { background:#4f46e5; }
+  .toggle::after { content:""; position:absolute; top:3px; left:3px; width:16px; height:16px; background:#fff; border-radius:999px; transition:left .15s; }
+  .toggle:checked::after { left:21px; }
 </style>
 </head>
 <body class="bg-neutral-50 text-neutral-900">
   <div id="root"></div>
   <noscript>JavaScriptを有効にしてください</noscript>
 
-  <!-- ==== 量子将棋（React・単一ファイル実装） ==== -->
+  <!-- ==== 量子将棋（AI入り・React単一ファイル実装） ==== -->
   <script type="text/babel">
-    const { useState } = React;
+    const { useState, useEffect, useRef } = React;
 
     // --- 基本ユーティリティ ---
     const inside = (f, r) => f >= 0 && f < 9 && r >= 0 && r < 9;
     const sqEq = (a, b) => !!a && !!b && a.f === b.f && a.r === b.r;
     const deepCopy = (x) => JSON.parse(JSON.stringify(x));
-    const QE_KINDS = ["R","B","G"]; // 量子分岐可能
+    const QE_KINDS = ["R","B","G"]; // 量子分岐可能（プレイヤーのみ使う）
     const dir = (side) => side === "Sente" ? 1 : -1;
     const inPromoZone = (side, r) => side === "Sente" ? r >= 6 : r <= 2;
     const emptyBoard = () => Array.from({length:9},()=>Array.from({length:9},()=>({})));
@@ -87,7 +94,12 @@
         selected: undefined, legalMoves: [],
         quantumAttempt: false, pendingSplit: undefined,
         senteHand: {}, goteHand: {},
-        log: [], ply: 1, winner: undefined, message: undefined
+        log: [], ply: 1, winner: undefined, message: undefined,
+        // === AI設定 ===
+        aiSente: false,  // 先手AI
+        aiGote:  true,   // 後手AI（デフォルトON）
+        aiLevel: 1,      // 0:ランダム / 1:取り優先
+        aiThinking: false
       };
     };
 
@@ -151,8 +163,9 @@
 
     function Game(){
       const [state, setState] = useState(() => setupInitial());
+      const aiTimer = useRef(null);
 
-      const reset = () => setState(setupInitial());
+      const reset = () => { if (aiTimer.current) clearTimeout(aiTimer.current); setState(setupInitial()); };
       const currentHand = state.turn === "Sente" ? state.senteHand : state.goteHand;
 
       const selectFromHand = (kind) => {
@@ -221,7 +234,7 @@
         const p = state.pieces[pieceId];
         const ns = deepCopy(state);
 
-        if (p.quantum?.status === "split") {
+        if (p.quantum?.status === "split") { // 動く時は実体化
           for (let r=0;r<9;r++) for (let f=0;f<9;f++) {
             if (ns.board[r][f].pieceId === pieceId) ns.board[r][f].pieceId = undefined;
           }
@@ -250,7 +263,7 @@
           } else {
             ns.board[to.r][to.f].pieceId = pieceId;
             ns.pieces[pieceId].quantum = { status:"none", origin:from, branches:[to,to] };
-            ns.pendingSplit = { pieceId, firstDest: to, coin:"TAILS" };
+            ns.pendingSplit = { pieceId, firstDest:to, coin:"TAILS" };
             ns.message = `Quantum coin = TAILS. もう一つの移動先を選んでください（${coord(from)} から到達可能・空マス）`;
             setState(ns); return;
           }
@@ -260,6 +273,17 @@
           endTurn(ns, `${state.turn}: ${id2str(ns.pieces[pieceId])} to ${coord(to)}`);
           setState(ns); return;
         }
+      };
+
+      const dropFromHand = (side, kind, to) => {
+        const ns = deepCopy(state);
+        const id = nid();
+        const p = { id, side, kind, promoted:false, quantum:{status:"none",origin:to,branches:[to,to]} };
+        ns.pieces[id] = p;
+        ns.board[to.r][to.f].pieceId = id;
+        removeFromHand(ns, side, kind);
+        endTurn(ns, `${side}: drop ${kind} to ${coord(to)}`);
+        setState(ns);
       };
 
       const id2str = (p) => `${p.side==="Sente"?"▲":"△"}${p.promoted?"+":""}${p.kind}`;
@@ -334,14 +358,7 @@
         if (state.selected?.fromHand) {
           const kind = state.selected.fromHand;
           if (state.legalMoves.some(x => sqEq(x, sq))) {
-            const ns = deepCopy(state);
-            const id = nid();
-            const p = { id, side:ns.turn, kind, promoted:false, quantum:{status:"none", origin:sq, branches:[sq,sq]} };
-            ns.pieces[id] = p;
-            ns.board[r][f].pieceId = id;
-            removeFromHand(ns, ns.turn, kind);
-            endTurn(ns, `${ns.turn}: drop ${kind} to ${coord(sq)}`);
-            setState(ns);
+            dropFromHand(state.turn, kind, sq);
           }
           return;
         }
@@ -350,24 +367,125 @@
         if (state.selected?.pieceId) {
           const from = state.selected.from;
           if (!state.legalMoves.some(m => sqEq(m, sq))) {
-            if (id) {
-              const p2 = state.pieces[id];
-              if (p2.side === state.turn) selectPieceAt(f, r);
-            }
+            if (id) { const p2 = state.pieces[id]; if (p2.side === state.turn) selectPieceAt(f, r); }
             return;
           }
           makeMove(from, sq);
           return;
         }
 
-        if (id) {
-          const p = state.pieces[id];
-          if (p.side === state.turn) selectPieceAt(f, r);
-        }
+        if (id) { const p = state.pieces[id]; if (p.side === state.turn) selectPieceAt(f, r); }
       };
 
       const statusText = () => state.winner ? `勝者: ${state.winner}` : `手番: ${state.turn}　${state.quantumAttempt ? "（量子試行 ON）" : ""}`;
-      const legend = "量子分岐: 飛・角・金のみ。量子試行ON→TAILSで2地点に同時配置。片方を取りに来たら50%で幻／50%で実体。";
+      const legend = "量子分岐: 飛・角・金のみ。量子試行ON→TAILSで2地点に同時配置。片方を取りに来たら50%で幻／50%で実体。AIは量子分岐を使いません。";
+
+      // ========= AI =========
+      const pieceValue = (kind, promoted) => {
+        // 大まかな価値（目安）
+        const base = {K:9999, R:9, B:8, G:6, S:5, N:4, L:3, P:1}[kind] || 0;
+        if (promoted) {
+          if (kind==="R"||kind==="B") return base+1;     // 竜・馬は少し加点
+          if (["S","N","L","P"].includes(kind)) return 6; // 成銀/桂/香/歩 ≒ 金
+        }
+        return base;
+      };
+
+      const enumerateMoves = (s, side) => {
+        const moves = [];
+        // 盤上の全駒
+        for (let r=0;r<9;r++) for (let f=0;f<9;f++) {
+          const id = s.board[r][f].pieceId; if (!id) continue;
+          const p = s.pieces[id]; if (!p || p.side !== side) continue;
+          const from = {f,r};
+          const list = promotedMoves(s, p, from);
+          for (const to of list) {
+            moves.push({type:"move", from, to, pieceId:id});
+          }
+        }
+        // 手駒ドロップ
+        const hand = handOf(s, side);
+        for (const [kind,count] of Object.entries(hand)) {
+          if (!count) continue;
+          const targets = dropTargets(s, side, kind);
+          for (const to of targets) moves.push({type:"drop", kind, to});
+        }
+        return moves;
+      };
+
+      const scoreMove = (s, mv) => {
+        // 取り優先＋ちょいヒューリスティック
+        let score = 0;
+        if (mv.type === "move") {
+          const victimId = s.board[mv.to.r][mv.to.f].pieceId;
+          if (victimId) {
+            const vic = s.pieces[victimId];
+            let v = pieceValue(vic.kind, !!vic.promoted);
+            if (vic.kind === "K") v += 5000;
+            if (vic.quantum?.status === "split") v *= 0.5; // 50%は幻
+            score += v;
+          }
+          // 成りが確定するなら少し加点
+          const p = s.pieces[mv.pieceId];
+          const will = (inPromoZone(p.side,mv.to.r) || inPromoZone(p.side, (mv.from?.r??mv.to.r))) &&
+                       (["R","B","S","N","L","P"].includes(p.kind));
+          if (will) score += 0.8;
+
+          // 盤中央寄りを少し好む
+          score += 0.05 * (4 - Math.abs(4 - mv.to.f)) + 0.03 * (4 - Math.abs(4 - mv.to.r));
+        } else {
+          // ドロップは中央を少し好む
+          score += 0.05 * (4 - Math.abs(4 - mv.to.f)) + 0.03 * (4 - Math.abs(4 - mv.to.r));
+          if (mv.kind==="P") score += 0.1;
+        }
+        // 微小なランダム性
+        score += Math.random() * 0.05;
+        return score;
+      };
+
+      const aiPlayOnce = () => {
+        const side = state.turn;
+        const s = deepCopy(state);
+        // AIは量子を使わない
+        s.quantumAttempt = false;
+
+        const all = enumerateMoves(s, side);
+        if (all.length === 0) {
+          s.winner = (side==="Sente") ? "Gote" : "Sente";
+          s.message = `${side} has no legal moves.`;
+          setState(s);
+          return;
+        }
+        let mv;
+        if (state.aiLevel === 0) {
+          // ランダム
+          mv = all[Math.floor(Math.random()*all.length)];
+        } else {
+          // 取り優先（最高スコア）
+          let best = -1e9, bestMv = all[0];
+          for (const m of all) {
+            const sc = scoreMove(s, m);
+            if (sc > best) { best = sc; bestMv = m; }
+          }
+          mv = bestMv;
+        }
+
+        if (mv.type === "drop") dropFromHand(side, mv.kind, mv.to);
+        else makeMove(mv.from, mv.to);
+      };
+
+      // 手番がAIのとき自動で指す
+      useEffect(()=>{
+        const aiTurn = (!state.winner) && ((state.turn==="Sente" && state.aiSente) || (state.turn==="Gote" && state.aiGote));
+        if (!aiTurn || state.pendingSplit) return;
+        if (state.aiThinking) return;
+        setState(s=>({...s, aiThinking:true}));
+        aiTimer.current = setTimeout(()=>{
+          aiPlayOnce();
+          setState(s=>({...s, aiThinking:false}));
+        }, 400);
+        return ()=> aiTimer.current && clearTimeout(aiTimer.current);
+      }, [state.turn, state.winner, state.aiSente, state.aiGote, state.pendingSplit]);
 
       return (
         <div className="w-full min-h-screen p-4 sm:p-6 bg-neutral-50 text-neutral-900">
@@ -376,7 +494,7 @@
               <div className="w-[calc(9*3rem)]">{renderHand(state.goteHand, "Gote")}</div>
               <div className="grid grid-cols-9 gap-1 p-2 bg-amber-50 rounded-2xl shadow-lg border border-amber-200">
                 {Array.from({length:9}).map((_,r)=>(Array.from({length:9}).map((__,f)=>(
-                  <button key={`${f},${r}`} className={tileClass(f,r)} onClick={()=>onClickSquare(f,r)} disabled={!!state.winner}>
+                  <button key={`${f},${r}`} className={tileClass(f,r)} onClick={()=>onClickSquare(f,r)} disabled={!!state.winner || state.aiThinking}>
                     {renderPiece(state.board[r][f].pieceId)}
                   </button>
                 ))))}
@@ -387,27 +505,48 @@
             <div className="flex flex-col gap-4">
               <div className="p-4 rounded-2xl bg-white shadow border">
                 <div className="flex items-center justify-between gap-3">
-                  <div className="text-lg font-bold">量子将棋 v1</div>
-                  <button className={"px-3 py-1 rounded-xl border shadow " + (state.quantumAttempt?"bg-indigo-600 text-white":"bg-white")} onClick={()=>setState(s=>({...s,quantumAttempt:!s.quantumAttempt}))} disabled={!!state.winner}>
-                    量子試行
-                  </button>
+                  <div className="text-lg font-bold">量子将棋 v2（AI対応）</div>
+                  <div className="flex items-center gap-4">
+                    <label className="flex items-center gap-2 text-sm">
+                      先手AI
+                      <input type="checkbox" className="toggle"
+                       checked={state.aiSente}
+                       onChange={e=>setState(s=>({...s, aiSente:e.target.checked}))}/>
+                    </label>
+                    <label className="flex items-center gap-2 text-sm">
+                      後手AI
+                      <input type="checkbox" className="toggle"
+                       checked={state.aiGote}
+                       onChange={e=>setState(s=>({...s, aiGote:e.target.checked}))}/>
+                    </label>
+                    <label className="flex items-center gap-2 text-sm">
+                      レベル
+                      <select value={state.aiLevel} onChange={e=>setState(s=>({...s, aiLevel:+e.target.value}))}
+                              className="border rounded px-2 py-1 text-sm">
+                        <option value="0">0: ランダム</option>
+                        <option value="1">1: 取り優先</option>
+                      </select>
+                    </label>
+                  </div>
                 </div>
-                <div className="mt-1 text-sm text-neutral-600">{statusText()}</div>
+                <div className="mt-1 text-sm text-neutral-600">
+                  {state.winner ? `勝者: ${state.winner}` : `手番: ${state.turn}　${state.quantumAttempt ? "（量子試行 ON）" : ""}`}
+                  {state.aiThinking && !state.winner && <span className="ml-2 text-indigo-600">(AI検討中…)</span>}
+                </div>
                 {state.message && <div className="mt-2 text-sm text-indigo-700">{state.message}</div>}
-                <div className="mt-3 text-xs text-neutral-500 leading-relaxed">{legend}</div>
+                <div className="mt-3 text-xs text-neutral-500 leading-relaxed">
+                  量子分岐: 飛・角・金のみ。量子試行ON→TAILSで2地点に同時配置。片方を取りに来たら50%で幻／50%で実体。AIは量子分岐を使いません。
+                </div>
                 <div className="mt-3 flex gap-2">
                   <button className="px-3 py-1 rounded-xl border shadow bg-white hover:bg-neutral-50" onClick={reset}>リセット</button>
+                  <button className="px-3 py-1 rounded-xl border shadow bg-white hover:bg-neutral-50"
+                          onClick={()=>setState(s=>({...s,quantumAttempt:!s.quantumAttempt}))}>
+                    量子試行 {state.quantumAttempt?"ON":"OFF"}
+                  </button>
                 </div>
               </div>
 
-              <div className="p-4 rounded-2xl bg-white shadow border">
-                <div className="font-semibold">手駒（先手）</div>
-                <div className="mt-2 text-sm">{Object.entries(state.senteHand).map(([k,v])=>`${pieceChar(k,false)}×${v}`).join("　")||"(なし)"}</div>
-                <div className="mt-3 font-semibold">手駒（後手）</div>
-                <div className="mt-2 text-sm">{Object.entries(state.goteHand).map(([k,v])=>`${pieceChar(k,false)}×${v}`).join("　")||"(なし)"}</div>
-              </div>
-
-              <div className="p-4 rounded-2xl bg-white shadow border max-h-[50vh] overflow-auto">
+              <div className="p-4 rounded-2xl bg-white shadow border max-h-[60vh] overflow-auto">
                 <div className="font-semibold mb-2">棋譜</div>
                 <ol className="text-sm space-y-1 list-decimal list-inside">
                   {state.log.map((m,i)=>(<li key={i} className="font-mono">{m.notation}</li>))}
@@ -425,7 +564,7 @@
 
   <!-- ==== 単一HTMLで完結する PWA（manifest と SW を動的生成） ==== -->
   <script>
-    // DataURLの簡易アイコン（濃紺に白い「Q」）— インストール時の見た目用
+    // DataURLの簡易アイコン（濃紺に白い「Q」）
     function makePngDataURL(size, bg="#1f2937", fg="#ffffff", ch="Q") {
       const c = document.createElement('canvas'); c.width = c.height = size;
       const ctx = c.getContext('2d');
@@ -438,7 +577,7 @@
     const icon192 = makePngDataURL(192);
     const icon512 = makePngDataURL(512);
 
-    // manifest をBlobで生成 → <link rel="manifest"> に差し込む
+    // manifest をBlobで生成
     const manifest = {
       name: "量子将棋（Quantum Shogi）",
       short_name: "量子将棋",
@@ -459,23 +598,23 @@
     link.rel = 'manifest'; link.href = manifestURL;
     document.head.appendChild(link);
 
-    // Service Worker をBlobから登録（単一HTMLでもPWA可）
+    // Service Worker をBlobから登録（キャッシュ名はv2に変更して更新を強制）
     const swCode = `
-      const CACHE_NAME = 'quantum-shogi-v1';
+      const CACHE_NAME = 'quantum-shogi-v2';
       const APP_SHELL = ['./','./index.html'];
-      self.addEventListener('install', e => {
-        e.waitUntil(caches.open(CACHE_NAME).then(c=>c.addAll(APP_SHELL)).then(()=>self.skipWaiting()));
+      self.addEventListener('install', (e) => {
+        e.waitUntil(caches.open(CACHE_NAME).then(cache => cache.addAll(APP_SHELL)).then(self.skipWaiting()));
       });
-      self.addEventListener('activate', e => {
-        e.waitUntil(caches.keys().then(keys => Promise.all(keys.map(k => k!==CACHE_NAME && caches.delete(k)))).then(()=>self.clients.claim()));
+      self.addEventListener('activate', (e) => {
+        e.waitUntil(caches.keys().then(keys => Promise.all(keys.map(k => k !== CACHE_NAME && caches.delete(k)))).then(() => self.clients.claim()));
       });
-      self.addEventListener('fetch', e => {
+      self.addEventListener('fetch', (e) => {
         const url = new URL(e.request.url);
         if (url.origin === location.origin) {
-          e.respondWith(caches.match(e.request).then(r => r || fetch(e.request)));
-        } else {
-          e.respondWith(fetch(e.request).catch(() => caches.match(e.request)));
+          e.respondWith(caches.match(e.request).then(res => res || fetch(e.request)));
+          return;
         }
+        e.respondWith(fetch(e.request).catch(() => caches.match(e.request)));
       });
     `;
     if ('serviceWorker' in navigator) {
